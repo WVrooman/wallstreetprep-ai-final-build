@@ -1,0 +1,6 @@
+{
+  "name": "WallStreetPrep AI",
+  "description": "Adaptive finance mock-interview coaching for undergraduate internship and analyst candidates across investment banking, private equity, and asset management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
