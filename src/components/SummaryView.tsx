@@ -13,6 +13,7 @@ import type {
   SessionSummaryData,
 } from '../types/interview.ts';
 import { FeedbackCard } from './FeedbackCard.tsx';
+import { SessionProgressBar } from './SessionProgressBar.tsx';
 
 interface SummaryViewProps {
   config: SessionConfig;
@@ -45,6 +46,8 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
       : null,
   );
 
+  const completedCount = counts.assessed + counts.skipped;
+
   const outcomeTiles = [
     {
       label: 'Assessed',
@@ -73,14 +76,24 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   ];
 
   return (
-    <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 sm:py-12 lg:px-8">
-      {/* Header */}
-      <section className="border-b border-[#DCD6C8] pb-6">
-        <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#14452F]">
-          {isPartialSession
-            ? 'Partial Session Summary (Incomplete)'
-            : 'Completed Session Summary'}
-        </p>
+    <>
+      <SessionProgressBar
+        config={config}
+        currentQuestionNumber={counts.totalLength}
+        completedCount={completedCount}
+        assessedCount={counts.assessed}
+        skippedCount={counts.skipped}
+        sticky={false}
+        isSummary={true}
+      />
+      <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 sm:py-12 lg:px-8">
+        {/* Header */}
+        <section className="border-b border-[#DCD6C8] pb-6">
+          <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#14452F]">
+            {isPartialSession
+              ? 'Partial Session Summary (Incomplete)'
+              : 'Completed Session Summary'}
+          </p>
         <h1 className="mt-2 font-display text-3xl font-semibold text-[#16201A] sm:text-4xl">
           {config.role} Interview Review
         </h1>
@@ -135,43 +148,95 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         )}
 
         {apiError && !summary && (
-          <div
-            role="alert"
-            className="border border-[#991B1B]/40 bg-[#FEF2F2] p-5 text-sm text-[#991B1B] rounded-sm"
-          >
-            <div className="flex items-start gap-3">
-              <AlertCircle
-                className="mt-0.5 h-5 w-5 shrink-0"
+          <div className="space-y-6">
+            <div
+              role="alert"
+              className="border border-[#991B1B]/40 bg-[#FEF2F2] p-5 text-sm text-[#991B1B] rounded-sm"
+            >
+              <div className="flex items-start gap-3">
+                <AlertCircle
+                  className="mt-0.5 h-5 w-5 shrink-0"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="font-semibold">
+                    Could not generate the AI narrative summary.
+                  </p>
+                  <p className="mt-1 text-[#7F1D1D]">{apiError}</p>
+                  <p className="mt-2 text-xs leading-relaxed text-[#7F1D1D]">
+                    Your recorded session outcome statistics above and all
+                    completed question assessments below remain preserved without
+                    inferred strengths or unsupported conclusions.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      disabled={isLoading}
+                      onClick={onRetrySummary}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 bg-[#991B1B] px-4 py-2 text-xs font-semibold text-[#FFFFFF] hover:bg-[#7F1D1D] disabled:opacity-50 cursor-pointer rounded-sm"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Retry Summary Generation</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <aside
+              aria-label="Educational practice disclaimer"
+              className="flex items-start gap-3 border border-[#DCD6C8] bg-[#F3EFE7] p-5 text-xs leading-relaxed text-[#3D4B42] rounded-sm"
+            >
+              <Info
+                className="mt-0.5 h-4 w-4 shrink-0 text-[#14452F]"
                 aria-hidden="true"
               />
               <div>
-                <p className="font-semibold">
-                  Could not generate the narrative summary.
+                <p className="font-semibold text-[#16201A]">
+                  Educational Practice Disclaimer
                 </p>
-                <p className="mt-1 text-[#7F1D1D]">{apiError}</p>
-                <button
-                  type="button"
-                  disabled={isLoading}
-                  onClick={onRetrySummary}
-                  className="mt-3 inline-flex min-h-[40px] items-center gap-1.5 bg-[#991B1B] px-4 py-2 text-xs font-semibold text-[#FFFFFF] hover:bg-[#7F1D1D] disabled:opacity-50 cursor-pointer rounded-sm"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Retry Summary Generation</span>
-                </button>
+                <p className="mt-1">
+                  These assessments are provided solely for educational
+                  interview practice and do not represent official employer
+                  evaluations or guarantee internship or employment outcomes.
+                </p>
               </div>
-            </div>
+            </aside>
           </div>
         )}
 
         {summary && (
           <div className="space-y-6">
+            {summary.generationSource === 'compiled_assessments' && (
+              <div
+                role="status"
+                className="flex flex-col gap-3 border border-[#14452F]/25 bg-[#F2F7F4] p-4 text-xs text-[#14452F] rounded-sm sm:flex-row sm:items-center sm:justify-between"
+              >
+                <p className="leading-relaxed">
+                  {summary.compilationNotice ||
+                    'Compiled deterministically from the individual AI assessments already recorded in this session.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={onRetrySummary}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 border border-[#14452F] bg-[#FFFFFF] px-3 py-1.5 font-semibold text-[#14452F] hover:bg-[#FBF9F5] disabled:opacity-50 cursor-pointer rounded-sm"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Retry AI Narrative</span>
+                </button>
+              </div>
+            )}
+
             <div className="border border-[#DCD6C8] bg-[#FFFFFF] p-6 sm:p-8 rounded-sm divide-y divide-[#ECE7DC]">
               {/* Overview */}
               <div className="pb-6">
                 <h2 className="font-display text-xl font-semibold text-[#16201A]">
-                  {isPartialSession
-                    ? 'Partial Session Overview'
-                    : 'Session Overview'}
+                  {summary.generationSource === 'compiled_assessments'
+                    ? 'Session Summary — Compiled from Your Interview Assessments'
+                    : isPartialSession
+                      ? 'Partial Session Overview'
+                      : 'Session Overview'}
                 </h2>
                 <p className="mt-2.5 text-sm leading-relaxed text-[#3D4B42]">
                   {summary.sessionOverview}
@@ -193,7 +258,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
 
                 <div>
                   <h3 className="font-display text-lg font-semibold text-[#92400E]">
-                    Identified Knowledge Gaps
+                    Identified Knowledge Gaps &amp; Areas for Improvement
                   </h3>
                   <ul className="mt-3 list-disc space-y-2 pl-4 text-sm leading-relaxed text-[#3D4B42]">
                     {summary.identifiedKnowledgeGaps.map((item, idx) => (
@@ -252,8 +317,8 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
             Question-by-Question Feedback
           </h2>
           <p className="mt-1 text-sm text-[#57665D]">
-            Expand any question from this session to review its rating,
-            feedback, and illustrative strong answer.
+            Expand any question from this session to review your response,
+            assessment feedback, or illustrative strong answer.
           </p>
 
           <div className="mt-5 space-y-4">
@@ -331,5 +396,6 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         </button>
       </div>
     </main>
+    </>
   );
 };

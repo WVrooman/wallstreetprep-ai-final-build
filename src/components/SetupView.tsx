@@ -74,22 +74,28 @@ export const SetupView: React.FC<SetupViewProps> = ({
   );
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
+  const buildValidatedConfig = (): SessionConfig | null => {
     if (!role) {
       setValidationError(
         'Please select your target finance role before beginning: Investment banking, Private equity, or Asset management.',
       );
-      return;
+      return null;
     }
     setValidationError(null);
-    onClearError();
-    onStartInterview({
+    return {
       role,
       category,
       startingDifficulty,
       length,
-    });
+    };
+  };
+
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const validConfig = buildValidatedConfig();
+    if (!validConfig) return;
+    onClearError();
+    onStartInterview(validConfig);
   };
 
   return (
@@ -104,7 +110,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             Adaptive finance mock interviews with structured coaching.
           </h1>
           <p className="mt-4 text-base leading-relaxed text-[#3D4B42]">
-            Practise answering technical and behavioural finance questions one
+            Practice answering technical and behavioural finance questions one
             prompt at a time. Receive rubric-grounded feedback, difficulty
             adaptation matched to your performance, and a session summary of
             your study priorities.
@@ -348,6 +354,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   })}
                 </div>
               </fieldset>
+
             </div>
 
             <div className="mt-8 flex flex-col gap-3 border-t border-[#DCD6C8] pt-6 sm:flex-row sm:items-center sm:justify-between">

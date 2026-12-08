@@ -18,6 +18,8 @@ interface FeedbackCardProps {
   skippedNotice?: string;
   illustrativeStrongAnswer?: string;
   headingPrefix?: string;
+  showQuestionPrompt?: boolean;
+  showSubmittedAnswer?: boolean;
 }
 
 function getRatingPresentation(rating: QuestionAssessmentFeedback['rating']) {
@@ -51,6 +53,8 @@ export const FeedbackCard: React.FC<FeedbackCardProps> = ({
   skippedNotice,
   illustrativeStrongAnswer,
   headingPrefix = 'Assessment & Feedback',
+  showQuestionPrompt = true,
+  showSubmittedAnswer = true,
 }) => {
   const answerExample =
     feedback?.illustrativeStrongAnswer ?? illustrativeStrongAnswer ?? '';
@@ -67,9 +71,11 @@ export const FeedbackCard: React.FC<FeedbackCardProps> = ({
             {headingPrefix} · Question {question.number} · {question.category} ·{' '}
             {question.difficulty}
           </p>
-          <p className="mt-1.5 text-sm font-medium text-[#16201A]">
-            {question.prompt}
-          </p>
+          {showQuestionPrompt && (
+            <p className="mt-1.5 text-sm font-medium text-[#16201A]">
+              {question.prompt}
+            </p>
+          )}
         </div>
 
         {/* Distinct Rating Block (Never hue-only: icon + explicit label) */}
@@ -101,11 +107,11 @@ export const FeedbackCard: React.FC<FeedbackCardProps> = ({
         </div>
       </div>
 
-      {/* Candidate Submitted Response (when assessed) */}
-      {submittedAnswer && (
+      {/* Candidate Submitted Response (preserved for session review) */}
+      {showSubmittedAnswer && submittedAnswer && (
         <div className="border-b border-[#ECE7DC] py-4">
           <h4 className="text-xs font-semibold uppercase tracking-wider text-[#57665D]">
-            Your Submitted Response
+            Your Submitted Response (Preserved)
           </h4>
           <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[#3D4B42]">
             {submittedAnswer}
@@ -120,7 +126,7 @@ export const FeedbackCard: React.FC<FeedbackCardProps> = ({
         </div>
       )}
 
-      {/* Distinct Structured Feedback Body */}
+      {/* Distinct Structured Feedback Body (Live AI Assessed only) */}
       {status === 'assessed' && feedback && (
         <div className="divide-y divide-[#ECE7DC]">
           <div className="grid gap-6 py-5 md:grid-cols-2">
@@ -174,7 +180,9 @@ export const FeedbackCard: React.FC<FeedbackCardProps> = ({
       {answerExample && (
         <div className="mt-2 border border-[#DCD6C8] bg-[#FBF9F5] p-4 sm:p-5 rounded-sm">
           <h4 className="text-xs font-semibold uppercase tracking-wider text-[#57665D]">
-            Illustrative Strong Answer
+            {status === 'skipped'
+              ? 'Illustrative Strong Answer (Skipped Question)'
+              : 'Illustrative Strong Answer'}
           </h4>
           <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[#16201A]">
             {answerExample}

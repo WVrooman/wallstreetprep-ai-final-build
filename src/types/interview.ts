@@ -51,6 +51,13 @@ export interface CompletedQuestionRecord {
   hintsUsed: string[];
 }
 
+export interface PendingQuestionReview {
+  record: CompletedQuestionRecord;
+  nextQuestion?: InterviewQuestion;
+  transitionNote?: string | null;
+  isFinalQuestion: boolean;
+}
+
 export interface OutcomeCounts {
   assessed: number;
   skipped: number;
@@ -59,8 +66,23 @@ export interface OutcomeCounts {
   totalLength: SessionLength;
 }
 
+export interface AssessedQuestionSummary {
+  questionNumber: number;
+  category: QuestionCategory;
+  difficulty: DifficultyLevel;
+  topic: string;
+  rating: AssessmentRating;
+  correctPart: string;
+  strengths: string[];
+  missingLinkOrImprovementSummary: string;
+  areasForImprovement: string[];
+  practiceAction: string;
+}
+
 export interface SessionSummaryData {
   isPartialSession: boolean;
+  generationSource?: 'ai' | 'compiled_assessments' | 'insufficient_evidence';
+  compilationNotice?: string;
   counts: OutcomeCounts;
   sessionOverview: string;
   demonstratedStrengths: string[];
@@ -96,5 +118,16 @@ export interface SkipInterviewResponse {
 
 export interface SummaryInterviewResponse {
   summary: SessionSummaryData;
-  history: ConversationTurn[];
+  history?: ConversationTurn[];
 }
+
+export interface HealthProbeResponse {
+  status: 'ok';
+  geminiConfigured: boolean;
+  serviceStatus: 'available' | 'unavailable' | 'unconfigured';
+  primaryModel: string;
+  fallbackModel: string;
+  latencyMs?: number;
+  message?: string;
+}
+

@@ -1,6 +1,25 @@
-import { GoogleGenAI, Type, type Content, type Schema } from '@google/genai';
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type Content,
+  type Schema,
+} from '@google/genai';
+import {
+  detectDeterministicNonAttempt,
+  findPreparedQuestionByPrompt,
+  getExpectedCategoryForQuestion,
+  selectPreparedQuestion,
+} from '../shared/practiceBank.ts';
+import {
+  EDUCATIONAL_DISCLAIMER,
+  buildZeroAssessedSummary,
+  compileSummaryFromAssessments,
+  extractAssessedSummariesFromHistory,
+} from '../shared/summaryCompiler.ts';
 import { WALLSTREETPREP_SYSTEM_INSTRUCTION } from './systemInstruction.ts';
 import type {
+  AssessedQuestionSummary,
   AssessmentRating,
   ConversationTurn,
   DifficultyLevel,
@@ -8,14 +27,18 @@ import type {
   InterviewQuestion,
   OutcomeCounts,
   QuestionAssessmentFeedback,
-  QuestionCategory,
   SessionConfig,
   SessionLength,
   SessionSummaryData,
   TargetRole,
 } from '../src/types/interview.ts';
 
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const PRIMARY_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+export const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+const OVERALL_DEADLINE_MS = 28000;
+const MIN_ATTEMPT_BUDGET_MS = 5500;
+const PROBE_DEADLINE_MS = 8000;
 
 const DIFFICULTY_ORDER: DifficultyLevel[] = [
   'Beginner',
@@ -43,6 +66,15 @@ export const VALID_DIFFICULTIES: DifficultyLevel[] = [
 
 export const VALID_LENGTHS: SessionLength[] = [3, 5, 10];
 
+const HINT_SYSTEM_INSTRUCTION =
+  'You are WallStreetPrep AI, a finance interview coach. Provide a concise, constructive hint that nudges the candidate toward the right analytical framework or STAR structure without revealing the complete answer.';
+
+const SKIP_SYSTEM_INSTRUCTION =
+  'You are WallStreetPrep AI, a finance interview coach. Generate an original finance interview question appropriate to the target role, category, and difficulty, and when asked, provide a concise illustrative strong answer.';
+
+const SUMMARY_SYSTEM_INSTRUCTION =
+  'You are WallStreetPrep AI, a finance interview coach. Synthesize a concise final session report strictly from the provided pre-assessed question summaries and exact session counts. Do not reassess answers, do not fabricate strengths or gaps, never treat skipped questions as knowledge gaps, and include a clear educational practice disclaimer.';
+
 export class GeminiServiceError extends Error {
   statusCode: number;
   code: string;
@@ -62,11 +94,16 @@ export class GeminiServiceError extends Error {
   }
 }
 
-function createGenAIClient(): GoogleGenAI {
+export function isGeminiConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
+function createGenAIClient(timeoutMs: number): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiServiceError(
-      'Server Gemini credentials are not configured. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      'Server Gemini credentials are not configured. Live AI coaching is unavailable until GEMINI_API_KEY is configured in Settings > Secrets.',
       500,
       'MISSING_API_KEY',
       false,
@@ -78,9 +115,77 @@ function createGenAIClient(): GoogleGenAI {
       headers: {
         'User-Agent': 'aistudio-build',
       },
+      timeout: Math.max(2000, timeoutMs),
     },
   });
 }
+
+function extractAskedPrompts(history: ConversationTurn[]): string[] {
+  const prompts: string[] = [];
+  for (const turn of history) {
+    if (turn.role !== 'model') continue;
+    try {
+      const parsed = JSON.parse(turn.text) as {
+        question?: { prompt?: string };
+        nextQuestion?: { prompt?: string };
+      };
+      const prompt = parsed.question?.prompt ?? parsed.nextQuestion?.prompt;
+      if (typeof prompt === 'string' && prompt.trim()) {
+        prompts.push(prompt.trim());
+      }
+    } catch {
+      // Ignore non-JSON history entries
+    }
+  }
+  return prompts;
+}
+
+function extractCompactPriorContext(
+  history: ConversationTurn[],
+  maxEntries = 6,
+): string[] {
+  const entries: string[] = [];
+  for (let i = 0; i < history.length; i++) {
+    const turn = history[i];
+    if (turn.role !== 'model') continue;
+    try {
+      const parsed = JSON.parse(turn.text) as {
+        outcomeType?: string;
+        assessment?: {
+          rating?: string;
+          adaptedDifficulty?: string;
+        };
+        skippedNotice?: string;
+        question?: { number?: number; category?: string; difficulty?: string; prompt?: string };
+        nextQuestion?: { number?: number; category?: string; difficulty?: string; prompt?: string };
+      };
+
+      const prevUserText = i > 0 && history[i - 1].role === 'user' ? history[i - 1].text : '';
+      const qMatch = prevUserText.match(/^Question\s+(\d+)\s+of\s+\d+\s+\([^,]+,\s*([^,]+),\s*([^)]+)\):\s*"([^"]+)"/m);
+
+      if (parsed.outcomeType === 'ASSESSED' && parsed.assessment) {
+        const label = qMatch
+          ? `Q${qMatch[1]} (${qMatch[2]}, ${qMatch[3]})`
+          : 'Prior question';
+        const promptText = qMatch ? qMatch[4] : '';
+        entries.push(
+          `- ${label} [${parsed.assessment.rating ?? 'Assessed'} -> ${parsed.assessment.adaptedDifficulty ?? ''}]: "${promptText}"`,
+        );
+      } else if (parsed.skippedNotice) {
+        entries.push(`- ${parsed.skippedNotice}`);
+      } else if (parsed.question?.prompt) {
+        entries.push(
+          `- Q${parsed.question.number ?? 1} (${parsed.question.category ?? ''}, ${parsed.question.difficulty ?? ''}): "${parsed.question.prompt}"`,
+        );
+      }
+    } catch {
+      // Ignore non-JSON history entries
+    }
+  }
+  return entries.slice(-maxEntries);
+}
+
+
 
 function toGenAIContents(
   history: ConversationTurn[],
@@ -97,14 +202,7 @@ function toGenAIContents(
   return contents;
 }
 
-export function getExpectedCategoryForQuestion(
-  preference: InterviewCategory,
-  questionNumber: number,
-): QuestionCategory {
-  if (preference === 'Technical') return 'Technical';
-  if (preference === 'Behavioural') return 'Behavioural';
-  return questionNumber % 2 === 1 ? 'Technical' : 'Behavioural';
-}
+export { getExpectedCategoryForQuestion };
 
 export function computeAdaptedDifficulty(
   current: DifficultyLevel,
@@ -127,101 +225,474 @@ function formatDifficultyTransitionFallback(
 ): string {
   if (prev === next) {
     if (rating === 'Strong' && prev === 'Advanced') {
-      return `Following your Strong rating, difficulty remains at Advanced (already at the highest supported level).`;
+      return 'Following your Strong rating, difficulty remains at Advanced (already at the highest supported level).';
     }
     if (rating === 'Needs Improvement' && prev === 'Beginner') {
-      return `Following a Needs Improvement rating, difficulty remains at Beginner (already at the foundational supported level).`;
+      return 'Following a Needs Improvement rating, difficulty remains at Beginner (already at the foundational supported level).';
     }
     return `Following a ${rating} rating, difficulty remains at ${next}.`;
   }
   return `Following a ${rating} rating, difficulty moves from ${prev} to ${next}.`;
 }
 
-async function generateStructuredJson<T>(
-  history: ConversationTurn[],
-  userPrompt: string,
-  responseSchema: Schema,
-): Promise<{ parsed: T; rawText: string }> {
-  const ai = createGenAIClient();
+function getUpstreamStatus(err: unknown): number {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+  ) {
+    return (err as { status: number }).status;
+  }
+  return 502;
+}
 
-  try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: toGenAIContents(history, userPrompt),
-      config: {
-        systemInstruction: WALLSTREETPREP_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema,
-      },
-    });
+function parseRetryAfterMs(err: unknown): number | null {
+  if (typeof err !== 'object' || err === null) {
+    return null;
+  }
 
-    const rawText = response.text?.trim();
-    if (!rawText) {
-      throw new GeminiServiceError(
-        'The coaching model returned an empty response. Please retry your request without losing your progress.',
-        502,
-        'EMPTY_MODEL_RESPONSE',
-        true,
-      );
+  const record = err as Record<string, unknown>;
+  const headers = record.headers as Record<string, unknown> | undefined;
+  const rawHeader =
+    headers?.['retry-after'] ??
+    headers?.['Retry-After'] ??
+    (typeof (record.response as { headers?: { get?: (k: string) => string | null } } | undefined)
+      ?.headers?.get === 'function'
+      ? (
+          record.response as { headers: { get: (k: string) => string | null } }
+        ).headers.get('retry-after')
+      : undefined);
+
+  if (typeof rawHeader === 'string' && rawHeader.trim()) {
+    const seconds = Number(rawHeader.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.round(seconds * 1000);
     }
-
-    let parsed: T;
-    try {
-      parsed = JSON.parse(rawText) as T;
-    } catch {
-      throw new GeminiServiceError(
-        'The coaching response could not be parsed cleanly. Please retry without advancing the interview.',
-        502,
-        'INVALID_JSON_RESPONSE',
-        true,
-      );
+    const parsedDate = Date.parse(rawHeader.trim());
+    if (!Number.isNaN(parsedDate)) {
+      return Math.max(0, parsedDate - Date.now());
     }
+  }
 
-    return { parsed, rawText };
-  } catch (err: unknown) {
-    if (err instanceof GeminiServiceError) {
-      throw err;
+  const message = err instanceof Error ? err.message : String(err);
+  const retryDelayMatch = message.match(/retry(?:Delay| in)\s*[:=]?\s*"?(\d+(?:\.\d+)?)s"?/i);
+  if (retryDelayMatch) {
+    const sec = Number(retryDelayMatch[1]);
+    if (Number.isFinite(sec) && sec >= 0) {
+      return Math.round(sec * 1000);
     }
+  }
 
-    const message =
-      err instanceof Error ? err.message : 'Unexpected upstream AI error.';
-    const status =
-      typeof err === 'object' &&
-      err !== null &&
-      'status' in err &&
-      typeof (err as { status?: unknown }).status === 'number'
-        ? (err as { status: number }).status
-        : 502;
+  return null;
+}
 
-    if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
-      throw new GeminiServiceError(
-        'The AI service is currently rate-limited. Wait a moment and retry; your interview state has been preserved.',
-        429,
-        'RATE_LIMITED',
-        true,
-      );
-    }
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-    if (
-      status === 401 ||
-      status === 403 ||
-      message.includes('PERMISSION_DENIED') ||
-      message.includes('API_KEY_INVALID')
-    ) {
-      throw new GeminiServiceError(
-        'Gemini API authentication failed. Please verify the server GEMINI_API_KEY in Settings > Secrets.',
-        403,
-        'API_KEY_INVALID',
-        false,
-      );
-    }
+function isPermanentError(status: number, message: string): boolean {
+  return (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('API_KEY_INVALID') ||
+    message.includes('INVALID_ARGUMENT') ||
+    message.includes('NOT_FOUND')
+  );
+}
 
-    throw new GeminiServiceError(
-      'Unable to reach the coaching model right now. Please retry; your current question and history remain intact.',
-      502,
-      'UPSTREAM_ERROR',
+function isTransientError(status: number, message: string): boolean {
+  return (
+    status === 408 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    message.includes('DEADLINE_EXCEEDED') ||
+    message.includes('UNAVAILABLE') ||
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('high demand') ||
+    message.includes('timeout') ||
+    message.includes('Timeout') ||
+    message.includes('aborted') ||
+    message.includes('ECONNRESET') ||
+    message.includes('fetch failed')
+  );
+}
+
+function mapUpstreamError(err: unknown): GeminiServiceError {
+  if (err instanceof GeminiServiceError) {
+    return err;
+  }
+
+  const message =
+    err instanceof Error ? err.message : 'Unexpected upstream AI error.';
+  const status = getUpstreamStatus(err);
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('API_KEY_INVALID')
+  ) {
+    return new GeminiServiceError(
+      'Gemini API authentication failed. Please verify the server GEMINI_API_KEY in Settings > Secrets.',
+      403,
+      'API_KEY_INVALID',
+      false,
+    );
+  }
+
+  if (status === 404 || message.includes('NOT_FOUND')) {
+    return new GeminiServiceError(
+      'Configured Gemini model endpoint returned not found. Please check model configuration.',
+      404,
+      'MODEL_NOT_FOUND',
+      false,
+    );
+  }
+
+  if (status === 400 || message.includes('INVALID_ARGUMENT')) {
+    return new GeminiServiceError(
+      'The AI request format was rejected by the model service. Please retry.',
+      400,
+      'INVALID_MODEL_REQUEST',
+      false,
+    );
+  }
+
+  if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
+    return new GeminiServiceError(
+      'Gemini API rate limit reached temporarily. Your active question, answer, and progress are preserved—please wait briefly and retry.',
+      429,
+      'RATE_LIMITED',
       true,
     );
+  }
+
+  if (status === 504 || status === 408 || message.includes('DEADLINE_EXCEEDED')) {
+    return new GeminiServiceError(
+      'The AI service exceeded the response deadline. Your active question, answer, and interview progress are preserved—please retry.',
+      504,
+      'DEADLINE_EXCEEDED',
+      true,
+    );
+  }
+
+  if (status === 503 || message.includes('UNAVAILABLE')) {
+    return new GeminiServiceError(
+      'Gemini is temporarily unavailable due to high demand (503). Your active question, answer, and progress are preserved—please retry shortly.',
+      503,
+      'SERVICE_UNAVAILABLE',
+      true,
+    );
+  }
+
+  return new GeminiServiceError(
+    'Unable to reach the live AI coaching service right now. Your active question, answer, and progress are preserved—please retry.',
+    502,
+    'UPSTREAM_ERROR',
+    true,
+  );
+}
+
+interface GeminiAttemptSpec {
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  maxAttemptTimeoutMs: number;
+}
+
+const MODEL_COOLDOWN_MS = 45000;
+const modelCooldownUntil = new Map<string, number>();
+const modelRateLimitUntil = new Map<string, number>();
+
+function isModelInCooldown(model: string, now = Date.now()): boolean {
+  const rateUntil = modelRateLimitUntil.get(model);
+  if (rateUntil && now < rateUntil) {
+    return true;
+  }
+  if (rateUntil && now >= rateUntil) {
+    modelRateLimitUntil.delete(model);
+  }
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (now >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function isModelRateLimited(model: string, now = Date.now()): boolean {
+  const rateUntil = modelRateLimitUntil.get(model);
+  if (!rateUntil) return false;
+  if (now >= rateUntil) {
+    modelRateLimitUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooldown(
+  model: string,
+  status: number,
+  retryAfterMs: number | null,
+): void {
+  const durationMs = Math.min(
+    120000,
+    Math.max(MODEL_COOLDOWN_MS, retryAfterMs ?? 0),
+  );
+  const until = Date.now() + durationMs;
+  modelCooldownUntil.set(model, until);
+  if (status === 429) {
+    const rateDurationMs = Math.min(
+      120000,
+      Math.max(15000, retryAfterMs ?? MODEL_COOLDOWN_MS),
+    );
+    modelRateLimitUntil.set(model, Date.now() + rateDurationMs);
+  }
+}
+
+const PRIMARY_ATTEMPT_SPEC: GeminiAttemptSpec = {
+  model: PRIMARY_GEMINI_MODEL,
+  thinkingLevel: ThinkingLevel.MINIMAL,
+  maxAttemptTimeoutMs: 20000,
+};
+
+const FALLBACK_ATTEMPT_SPEC: GeminiAttemptSpec = {
+  model: FALLBACK_GEMINI_MODEL,
+  thinkingLevel: ThinkingLevel.MINIMAL,
+  maxAttemptTimeoutMs: 14000,
+};
+
+function buildAttemptSchedule(
+  allowFallbackRetries: boolean,
+  maxAttempts?: number,
+): GeminiAttemptSpec[] {
+  const now = Date.now();
+  const primaryRateLimited = isModelRateLimited(PRIMARY_GEMINI_MODEL, now);
+  const fallbackRateLimited = isModelRateLimited(FALLBACK_GEMINI_MODEL, now);
+
+  if (primaryRateLimited && fallbackRateLimited) {
+    const earliestResetMs = Math.min(
+      (modelRateLimitUntil.get(PRIMARY_GEMINI_MODEL) ?? now) - now,
+      (modelRateLimitUntil.get(FALLBACK_GEMINI_MODEL) ?? now) - now,
+    );
+    const waitSec = Math.max(1, Math.ceil(earliestResetMs / 1000));
+    throw new GeminiServiceError(
+      `Gemini API rate limit cooldown active. Your progress and answer are preserved—please wait ~${waitSec}s before retrying.`,
+      429,
+      'RATE_LIMITED',
+      true,
+    );
+  }
+
+  const primaryCooling = isModelInCooldown(PRIMARY_GEMINI_MODEL, now);
+  const fallbackCooling = isModelInCooldown(FALLBACK_GEMINI_MODEL, now);
+
+  const candidates: GeminiAttemptSpec[] = [];
+  if (primaryCooling && !fallbackCooling && !fallbackRateLimited) {
+    candidates.push(FALLBACK_ATTEMPT_SPEC);
+    if (!primaryRateLimited) {
+      candidates.push(PRIMARY_ATTEMPT_SPEC);
+    }
+  } else {
+    if (!primaryRateLimited) {
+      candidates.push(PRIMARY_ATTEMPT_SPEC);
+    }
+    if (!fallbackRateLimited) {
+      candidates.push(FALLBACK_ATTEMPT_SPEC);
+    }
+  }
+
+  if (!allowFallbackRetries) {
+    return candidates.slice(0, 1);
+  }
+
+  return maxAttempts ? candidates.slice(0, maxAttempts) : candidates;
+}
+
+async function executeGeminiStructuredRequest<T>(params: {
+  contents: Content[];
+  systemInstruction: string;
+  responseSchema: Schema;
+  deadlineAt?: number;
+  allowFallbackRetries?: boolean;
+  maxAttempts?: number;
+}): Promise<{ parsed: T; rawText: string; deadlineAt: number }> {
+  const deadlineAt = params.deadlineAt ?? Date.now() + OVERALL_DEADLINE_MS;
+  const schedule = buildAttemptSchedule(
+    params.allowFallbackRetries !== false,
+    params.maxAttempts,
+  );
+
+  let lastError: unknown;
+
+  for (let i = 0; i < schedule.length; i++) {
+    const remainingBudgetMs = deadlineAt - Date.now();
+    const requiredBudget = i === 0 ? 2000 : MIN_ATTEMPT_BUDGET_MS;
+    if (remainingBudgetMs < requiredBudget) {
+      break;
+    }
+
+    const attempt = schedule[i];
+    const attemptTimeoutMs = Math.min(
+      attempt.maxAttemptTimeoutMs,
+      Math.max(2000, remainingBudgetMs - 400),
+    );
+    const ai = createGenAIClient(attemptTimeoutMs);
+
+    try {
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents: params.contents,
+        config: {
+          systemInstruction: params.systemInstruction,
+          thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: params.responseSchema,
+        },
+      });
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        throw new GeminiServiceError(
+          'The coaching model returned an empty response. Your progress and answer are preserved—please retry.',
+          502,
+          'EMPTY_MODEL_RESPONSE',
+          true,
+        );
+      }
+
+      try {
+        const parsed = JSON.parse(rawText) as T;
+        modelCooldownUntil.delete(attempt.model);
+        modelRateLimitUntil.delete(attempt.model);
+        return { parsed, rawText, deadlineAt };
+      } catch (parseErr) {
+        console.error(
+          '[geminiClient] Invalid JSON from model:',
+          parseErr instanceof Error ? parseErr.message : parseErr,
+        );
+        throw new GeminiServiceError(
+          'The coaching response could not be parsed cleanly. Please retry without advancing the interview.',
+          502,
+          'INVALID_JSON_RESPONSE',
+          true,
+        );
+      }
+    } catch (err: unknown) {
+      if (err instanceof GeminiServiceError) {
+        throw err;
+      }
+
+      lastError = err;
+      const status = getUpstreamStatus(err);
+      const message = err instanceof Error ? err.message : String(err);
+      const permanentOrUnexpected =
+        isPermanentError(status, message) || !isTransientError(status, message);
+
+      const retryAfterMs = parseRetryAfterMs(err);
+      if (
+        status === 503 ||
+        status === 429 ||
+        status === 504 ||
+        message.includes('UNAVAILABLE') ||
+        message.includes('RESOURCE_EXHAUSTED') ||
+        message.includes('DEADLINE_EXCEEDED')
+      ) {
+        markModelCooldown(attempt.model, status, retryAfterMs);
+      }
+
+      if (permanentOrUnexpected || i + 1 >= schedule.length) {
+        console.error(
+          `[geminiClient] Attempt ${i + 1}/${schedule.length} (${attempt.model}, ${attempt.thinkingLevel}) failed with status ${status}: ${message.slice(0, 200)}`,
+        );
+      } else {
+        console.info(
+          `[geminiClient] Attempt ${i + 1}/${schedule.length} (${attempt.model}, ${attempt.thinkingLevel}) hit transient status ${status}; failing over.`,
+        );
+      }
+
+      if (permanentOrUnexpected) {
+        throw mapUpstreamError(err);
+      }
+
+      if (i + 1 >= schedule.length) {
+        break;
+      }
+
+      const nextAttempt = schedule[i + 1];
+      const switchingModels = nextAttempt.model !== attempt.model;
+
+      const baseBackoffMs = 450 * Math.pow(2, i);
+      const jitterMs = Math.floor(Math.random() * 400);
+      const waitMs = switchingModels
+        ? 250
+        : Math.min(
+            3500,
+            retryAfterMs !== null ? Math.max(retryAfterMs, 300) : baseBackoffMs + jitterMs,
+          );
+
+      const budgetAfterWait = deadlineAt - (Date.now() + waitMs);
+      if (
+        (!switchingModels &&
+          retryAfterMs !== null &&
+          retryAfterMs > deadlineAt - Date.now() - MIN_ATTEMPT_BUDGET_MS) ||
+        budgetAfterWait < MIN_ATTEMPT_BUDGET_MS
+      ) {
+        console.error(
+          `[geminiClient] Stopping retries early: remaining budget (${deadlineAt - Date.now()}ms) insufficient after ${waitMs}ms backoff.`,
+        );
+        break;
+      }
+
+      await sleep(waitMs);
+    }
+  }
+
+  throw mapUpstreamError(lastError);
+}
+
+export async function probeGeminiConnectivity(): Promise<{
+  available: boolean;
+  latencyMs: number;
+  message?: string;
+}> {
+  const startedAt = Date.now();
+  if (!isGeminiConfigured()) {
+    return {
+      available: false,
+      latencyMs: Date.now() - startedAt,
+      message: 'GEMINI_API_KEY is not configured on the server.',
+    };
+  }
+
+  try {
+    await executeGeminiStructuredRequest<{ ok: boolean }>({
+      contents: [{ role: 'user', parts: [{ text: 'Return {"ok":true}.' }] }],
+      systemInstruction: 'Respond only with {"ok":true}.',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: { ok: { type: Type.BOOLEAN } },
+        required: ['ok'],
+      },
+      deadlineAt: Date.now() + PROBE_DEADLINE_MS,
+      allowFallbackRetries: false,
+      maxAttempts: 1,
+    });
+    return { available: true, latencyMs: Date.now() - startedAt };
+  } catch (err: unknown) {
+    const mapped = mapUpstreamError(err);
+    return {
+      available: false,
+      latencyMs: Date.now() - startedAt,
+      message: mapped.message,
+    };
   }
 }
 
@@ -244,118 +715,23 @@ const QUESTION_SCHEMA: Schema = {
   required: ['number', 'category', 'difficulty', 'prompt', 'assumptions'],
 };
 
-// Prepared opening questions keep setup independent of Gemini availability.
-const OPENING_QUESTIONS: Record<TargetRole, Record<QuestionCategory, Record<DifficultyLevel, string[]>>> = {
-  "Investment banking": {
-    Technical: {
-      Beginner: [
-        "How do the income statement, balance sheet and cash flow statement connect?",
-        "Why can a profitable company still run short of cash?",
-      ],
-      Intermediate: [
-        "A company buys equipment for $100 using cash. How do the three statements change at purchase, before any depreciation?",
-        "Two similar businesses trade at different EV/EBITDA multiples. What would you investigate first?",
-      ],
-      Advanced: [
-        "How would you reconcile a DCF valuation above the range implied by trading comparables before presenting it to a client?",
-        "How would you evaluate whether EPS accretion in a debt-funded acquisition translates into value creation?",
-      ],
-    },
-    Behavioural: {
-      Beginner: [
-        "Tell me about a time you caught an error before a piece of work was delivered.",
-        "Describe a time you had to deliver accurate work under a tight deadline.",
-      ],
-      Intermediate: [
-        "Describe a time you reconciled conflicting feedback from two reviewers on a deadline.",
-        "Tell me about a time you explained a complex analysis to someone who needed a decision quickly.",
-      ],
-      Advanced: [
-        "Tell me about a time you challenged an important assumption late in a project. How did you handle the deadline and the outcome?",
-        "Describe a time you had to escalate a material error despite pressure to proceed. What did you do?",
-      ],
-    },
-  },
-  "Private equity": {
-    Technical: {
-      Beginner: [
-        "How can leverage increase both the upside and downside for equity investors in a buyout?",
-        "What characteristics would make a company a good candidate for a leveraged buyout?",
-      ],
-      Intermediate: [
-        "Holding exit enterprise value constant, how does paying down debt affect the sponsor’s exit equity value and return?",
-        "What would you examine to decide whether a target can support its proposed acquisition debt?",
-      ],
-      Advanced: [
-        "How would you separate operating improvements, deleveraging and multiple expansion when evaluating the quality of a buyout return?",
-        "How would you stress-test a buyout if margins fell just as the target needed to refinance?",
-      ],
-    },
-    Behavioural: {
-      Beginner: [
-        "Tell me about a time you investigated a claim before accepting it.",
-        "Describe a time you changed your recommendation after learning something new.",
-      ],
-      Intermediate: [
-        "Tell me about a time you found evidence that weakened a team recommendation. How did you raise it?",
-        "Describe a time you prioritized several open questions when you had limited time for research.",
-      ],
-      Advanced: [
-        "Tell me about a time you challenged a strongly held investment or project thesis. How did you decide what evidence mattered?",
-        "Describe a time you made a recommendation with incomplete evidence and explained what would change your mind.",
-      ],
-    },
-  },
-  "Asset management": {
-    Technical: {
-      Beginner: [
-        "What happens to the price of an existing fixed-rate bond when market yields rise, and why?",
-        "What risk can diversification reduce, and what risk remains in a diversified equity portfolio?",
-      ],
-      Intermediate: [
-        "What would you investigate before attributing a fund’s outperformance to security selection?",
-        "How would you compare the interest-rate sensitivity of two bonds with different durations?",
-      ],
-      Advanced: [
-        "How would you distinguish a manager’s stock-selection skill from unintended factor exposure across market regimes?",
-        "How would you test whether a portfolio hedge would still protect the portfolio if correlations changed sharply?",
-      ],
-    },
-    Behavioural: {
-      Beginner: [
-        "Tell me about a time you explained a recommendation to someone with a different perspective.",
-        "Describe a time you used evidence to choose between two options.",
-      ],
-      Intermediate: [
-        "Tell me about a time new information challenged your original analysis. How did you respond?",
-        "Describe a time you communicated uncertainty while defending a recommendation.",
-      ],
-      Advanced: [
-        "Describe a time you revisited a decision after a poor outcome. How did you separate the quality of the process from the outcome?",
-        "Tell me about a time you had to defend a well-researched view against a strong consensus. What evidence would have changed your view?",
-      ],
-    },
-  },
-};
-
 export async function startInterviewTurn(config: SessionConfig): Promise<{
   question: InterviewQuestion;
   history: ConversationTurn[];
 }> {
-  const category = getExpectedCategoryForQuestion(config.category, 1);
-  const choices = OPENING_QUESTIONS[config.role][category][config.startingDifficulty];
-  const question: InterviewQuestion = {
-    number: 1,
-    category,
+  const { question } = selectPreparedQuestion({
+    config,
+    questionNumber: 1,
     difficulty: config.startingDifficulty,
-    prompt: choices[Math.floor(Math.random() * choices.length)],
-    assumptions: '',
-  };
-  // Subsequent coaching turns receive the same role, preferences and active question.
+  });
+
   return {
     question,
     history: [
-      { role: 'user', text: 'Start a mock interview with these preferences: ' + JSON.stringify(config) },
+      {
+        role: 'user',
+        text: `Start mock interview: role=${config.role}, category=${config.category}, startingDifficulty=${config.startingDifficulty}, length=${config.length}`,
+      },
       { role: 'model', text: JSON.stringify({ question }) },
     ],
   };
@@ -414,55 +790,46 @@ const VALID_RATINGS: AssessmentRating[] = [
 const ASSESSMENT_SCHEMA: Schema = {
   type: Type.OBJECT,
   description:
-    'Required when outcomeType is ASSESSED. Every field must contain personalized, accurate, non-empty coaching content.',
+    'Required when outcomeType is ASSESSED. Populate every field with concise, personalized coaching.',
   properties: {
     rating: {
       type: Type.STRING,
       enum: ['Strong', 'Developing', 'Needs Improvement'],
-      description: 'Rubric rating for the submitted attempt.',
     },
     correctPart: {
       type: Type.STRING,
       description:
-        'Specific financial or behavioural points the candidate got right. If no correct financial knowledge was demonstrated, explicitly state that without inventing or claiming correct knowledge.',
+        'Specific points the candidate got right, or explicit statement if no correct knowledge was demonstrated.',
     },
     strengths: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description:
-        'At least one concrete strength observed in the response, or a candid note that no relevant financial/behavioural strengths were demonstrated yet.',
+      description: '1-3 concise strengths or candid note if none demonstrated yet.',
     },
     missingLinkOrImprovementSummary: {
       type: Type.STRING,
-      description:
-        'For technical questions, the most important missing link or conceptual error; for behavioural questions, the primary STAR structure or specificity gap.',
+      description: 'Primary technical missing link/error or behavioural STAR gap.',
     },
     areasForImprovement: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description:
-        'At least one specific, actionable area for improvement tied directly to the question and candidate answer.',
+      description: '1-3 specific actionable improvements tied to this response.',
     },
     practiceAction: {
       type: Type.STRING,
-      description:
-        'One specific, concrete action the student can practise next.',
+      description: 'One concrete next practice action.',
     },
     illustrativeStrongAnswer: {
       type: Type.STRING,
-      description:
-        'Complete, concise illustrative example of a strong answer to this question.',
+      description: 'Concise, complete illustrative strong answer (2-4 sentences).',
     },
     adaptedDifficulty: {
       type: Type.STRING,
       enum: ['Beginner', 'Intermediate', 'Advanced'],
-      description:
-        'Difficulty level for the next turn: Strong increases by 1 (max Advanced), Developing maintains current level, Needs Improvement decreases by 1 (min Beginner).',
     },
     difficultyTransitionNote: {
       type: Type.STRING,
-      description:
-        'One short sentence stating the previous difficulty level, new difficulty level, and triggering rating (or explaining why the level stays at a boundary).',
+      description: 'One sentence stating prior difficulty, new difficulty, and rating.',
     },
   },
   required: [
@@ -580,45 +947,65 @@ export async function submitAnswerTurn(params: {
   history: ConversationTurn[];
 }> {
   const { config, activeQuestion, answerText, history } = params;
+
+  // Deterministic short-circuit for predictable uncertainty / non-attempt inputs
+  const deterministicMatch = detectDeterministicNonAttempt(
+    answerText,
+    activeQuestion,
+  );
+  if (deterministicMatch) {
+    return {
+      outcomeType: 'CLARIFICATION_NEEDED',
+      clarificationMessage: deterministicMatch.clarificationMessage,
+      history: [
+        ...history,
+        {
+          role: 'user',
+          text: `Question ${activeQuestion.number}: "${answerText}"`,
+        },
+        {
+          role: 'model',
+          text: JSON.stringify({
+            outcomeType: 'CLARIFICATION_NEEDED',
+            clarificationMessage: deterministicMatch.clarificationMessage,
+          }),
+        },
+      ],
+    };
+  }
+
   const isFinalQuestion = activeQuestion.number >= config.length;
   const nextNumber = activeQuestion.number + 1;
   const nextExpectedCategory = getExpectedCategoryForQuestion(
     config.category,
     nextNumber,
   );
+  const askedPrompts = extractAskedPrompts(history);
+  const priorContext = extractCompactPriorContext(history, 6);
 
   const userPrompt = [
-    `Active Question ${activeQuestion.number} of ${config.length} (${config.role}, ${activeQuestion.category}, ${activeQuestion.difficulty}):`,
-    `"${activeQuestion.prompt}"`,
+    `Session: ${config.role} | Category: ${config.category} | Question ${activeQuestion.number} of ${config.length}`,
+    `Active Question (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
     activeQuestion.assumptions
       ? `Given assumptions: ${activeQuestion.assumptions}`
       : '',
+    priorContext.length > 0
+      ? `Prior session turns (do not repeat prompts):\n${priorContext.join('\n')}`
+      : askedPrompts.length > 0
+        ? `Previously asked prompts (do not repeat): ${askedPrompts.slice(-6).join(' | ')}`
+        : '',
     '',
     'Candidate submission:',
     '"""',
     answerText,
     '"""',
     '',
-    'Instructions for this turn:',
-    '1. Classify outcomeType as "ASSESSED" or "CLARIFICATION_NEEDED":',
-    '   - Use "CLARIFICATION_NEEDED" ONLY if the candidate explicitly asks for clarification/a hint, or submits unrelated/ambiguous text that cannot be evaluated as an answer attempt.',
-    '   - If the candidate states they do not know (e.g., "I don\'t know", "not sure", "no idea") or provides an incorrect/incomplete attempt, you MUST set outcomeType to "ASSESSED" (never "CLARIFICATION_NEEDED").',
-    '2. When outcomeType is "CLARIFICATION_NEEDED":',
-    '   - Populate clarificationMessage with limited, constructive guidance or a clarification request without revealing the answer, and omit assessment and nextQuestion.',
-    '3. When outcomeType is "ASSESSED":',
-    '   - You MUST populate EVERY single field inside the "assessment" object for both Technical and Behavioural questions:',
-    '     * rating: "Strong", "Developing", or "Needs Improvement".',
-    '     * correctPart: Explicitly identify what was correct. If the candidate said "I don\'t know" or demonstrated no correct financial/behavioural knowledge, explicitly state that no correct financial knowledge was demonstrated yet — NEVER claim correct knowledge when none was demonstrated.',
-    '     * strengths: Non-empty array of specific strengths observed (or if none were demonstrated, candidly state that no relevant financial/behavioural strengths were demonstrated yet, optionally noting honest recognition of uncertainty without fabricating financial knowledge).',
-    '     * missingLinkOrImprovementSummary: For Technical, identify the most important missing link or misconception (or core concept to learn if "I don\'t know"). For Behavioural, identify the key STAR structure or specificity gap.',
-    '     * areasForImprovement: Non-empty array of specific, constructive improvements.',
-    '     * practiceAction: One specific, concrete action the student can practise.',
-    '     * illustrativeStrongAnswer: A complete, concise, high-quality illustrative strong answer explaining the concept thoroughly (without inventing personal experiences on behalf of the candidate for behavioural questions).',
-    `     * adaptedDifficulty: Derived strictly from current difficulty (${activeQuestion.difficulty}): Strong -> +1 level (max Advanced); Developing -> stay at ${activeQuestion.difficulty}; Needs Improvement -> -1 level (min Beginner).`,
-    '     * difficultyTransitionNote: One sentence stating previous difficulty, new difficulty, and triggering rating (or explaining at a boundary why the level stays there).',
+    'Turn directives:',
+    '- Classify outcomeType: "ASSESSED" for any substantive attempt (strong, partial, or incorrect); "CLARIFICATION_NEEDED" only if asking for a hint, unrelated/ambiguous, or declining without trying (omit assessment & nextQuestion).',
+    `- If ASSESSED (applies to both Technical and Behavioural): populate EVERY field of "assessment" concisely (1-2 sentences per text field, 1-2 bullets per array, 2-4 sentences for illustrativeStrongAnswer). From ${activeQuestion.difficulty}, set adaptedDifficulty (Strong -> +1 max Advanced, Developing -> same, Needs Improvement -> -1 min Beginner).`,
     isFinalQuestion
-      ? '4. This is the final question of the session, so omit nextQuestion.'
-      : `4. When outcomeType is "ASSESSED", also generate nextQuestion as Question ${nextNumber} of ${config.length} with category "${nextExpectedCategory}" at adaptedDifficulty (reinforcing a concept the candidate struggled with when appropriate).`,
+      ? '- Final question reached: omit nextQuestion.'
+      : `- If ASSESSED, include nextQuestion as Question ${nextNumber} of ${config.length} (${nextExpectedCategory}, at adaptedDifficulty) without repeating earlier prompts.`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -632,8 +1019,6 @@ export async function submitAnswerTurn(params: {
       },
       clarificationMessage: {
         type: Type.STRING,
-        description:
-          'Required when outcomeType is CLARIFICATION_NEEDED. Helpful guidance or clarification request without revealing the answer.',
       },
       assessment: ASSESSMENT_SCHEMA,
       ...(isFinalQuestion ? {} : { nextQuestion: QUESTION_SCHEMA }),
@@ -648,11 +1033,12 @@ export async function submitAnswerTurn(params: {
     nextQuestion?: InterviewQuestion;
   }
 
-  const { parsed, rawText } = await generateStructuredJson<RawAnswerPayload>(
-    history,
-    userPrompt,
-    primarySchema,
-  );
+  const { parsed, rawText, deadlineAt } =
+    await executeGeminiStructuredRequest<RawAnswerPayload>({
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      systemInstruction: WALLSTREETPREP_SYSTEM_INSTRUCTION,
+      responseSchema: primarySchema,
+    });
 
   if (
     parsed.outcomeType !== 'ASSESSED' &&
@@ -665,6 +1051,16 @@ export async function submitAnswerTurn(params: {
       true,
     );
   }
+
+  const compactUserHistory = [
+    `Question ${activeQuestion.number} of ${config.length} (${config.role}, ${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+    activeQuestion.assumptions
+      ? `Assumptions: ${activeQuestion.assumptions}`
+      : '',
+    `Candidate submission: "${answerText}"`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   if (parsed.outcomeType === 'CLARIFICATION_NEEDED') {
     const clarificationMessage = parsed.clarificationMessage?.trim();
@@ -681,8 +1077,14 @@ export async function submitAnswerTurn(params: {
       clarificationMessage,
       history: [
         ...history,
-        { role: 'user', text: userPrompt },
-        { role: 'model', text: rawText },
+        { role: 'user', text: compactUserHistory },
+        {
+          role: 'model',
+          text: JSON.stringify({
+            outcomeType: 'CLARIFICATION_NEEDED',
+            clarificationMessage,
+          }),
+        },
       ],
     };
   }
@@ -695,12 +1097,12 @@ export async function submitAnswerTurn(params: {
   let needsNextQuestion =
     !isFinalQuestion && !candidateNextQuestion?.prompt?.trim();
 
-  let finalRawText = rawText;
-
-  // Perform at most one targeted repair request if essential assessment fields or nextQuestion are missing.
-  if (!assessmentValidation.valid || needsNextQuestion) {
+  // At most one targeted single-attempt repair if remaining deadline allows
+  if (
+    (!assessmentValidation.valid || needsNextQuestion) &&
+    deadlineAt - Date.now() >= MIN_ATTEMPT_BUDGET_MS
+  ) {
     const repairHistory: ConversationTurn[] = [
-      ...history,
       { role: 'user', text: userPrompt },
       { role: 'model', text: rawText },
     ];
@@ -718,20 +1120,25 @@ export async function submitAnswerTurn(params: {
       };
 
       const repairPrompt = [
-        `Your previous JSON response was incomplete. The following required assessment fields were missing or too brief: ${assessmentValidation.missingFields.join(', ')}.`,
+        `Your previous JSON response omitted or under-filled required assessment fields: ${assessmentValidation.missingFields.join(', ')}.`,
         needsNextQuestion
           ? `Also generate nextQuestion as Question ${nextNumber} of ${config.length} with category "${nextExpectedCategory}".`
           : '',
-        'Return a complete, personalized assessment object with every single field meaningfully populated for the candidate submission above.',
-        'Remember: if the candidate answered "I don\'t know" or demonstrated no correct financial knowledge, assign Needs Improvement, honestly state in correctPart that no correct financial knowledge was demonstrated, explain the concept clearly in missingLinkOrImprovementSummary and areasForImprovement, provide a concrete practiceAction, and write a complete illustrativeStrongAnswer.',
+        'Return a complete, personalized assessment object with every field meaningfully populated.',
       ]
         .filter(Boolean)
         .join('\n');
 
-      const repaired = await generateStructuredJson<{
+      const repaired = await executeGeminiStructuredRequest<{
         assessment?: RawAssessmentPayload;
         nextQuestion?: InterviewQuestion;
-      }>(repairHistory, repairPrompt, repairSchema);
+      }>({
+        contents: toGenAIContents(repairHistory, repairPrompt),
+        systemInstruction: WALLSTREETPREP_SYSTEM_INSTRUCTION,
+        responseSchema: repairSchema,
+        deadlineAt,
+        allowFallbackRetries: false,
+      });
 
       assessmentValidation = validateAssessmentPayload(
         repaired.parsed?.assessment,
@@ -742,48 +1149,37 @@ export async function submitAnswerTurn(params: {
         candidateNextQuestion = repaired.parsed.nextQuestion;
         needsNextQuestion = false;
       }
-
-      if (!assessmentValidation.valid || needsNextQuestion) {
-        throw new GeminiServiceError(
-          'The coaching model returned incomplete assessment feedback after retry. Your current question and answer remain intact; please retry.',
-          502,
-          'INCOMPLETE_ASSESSMENT',
-          true,
-        );
-      }
-
-      finalRawText = JSON.stringify({
-        outcomeType: 'ASSESSED',
-        assessment: assessmentValidation.feedback,
-        ...(isFinalQuestion ? {} : { nextQuestion: candidateNextQuestion }),
-      });
     } else if (needsNextQuestion) {
       const expectedDifficulty = assessmentValidation.feedback.adaptedDifficulty;
-      const followUpPrompt = `Generate only question ${nextNumber} of ${config.length} for the ${config.role} interview. Use category ${nextExpectedCategory} and difficulty ${expectedDifficulty}. Use the prior assessment as context. Return one fresh question without revealing its answer.`;
-      const generated = await generateStructuredJson<{
+      const followUpPrompt = `Generate only question ${nextNumber} of ${config.length} for the ${config.role} interview (${nextExpectedCategory}, ${expectedDifficulty}). Avoid repeating earlier prompts.`;
+      const generated = await executeGeminiStructuredRequest<{
         question: InterviewQuestion;
-      }>(repairHistory, followUpPrompt, {
-        type: Type.OBJECT,
-        properties: { question: QUESTION_SCHEMA },
-        required: ['question'],
+      }>({
+        contents: toGenAIContents(repairHistory, followUpPrompt),
+        systemInstruction: SKIP_SYSTEM_INSTRUCTION,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: { question: QUESTION_SCHEMA },
+          required: ['question'],
+        },
+        deadlineAt,
+        allowFallbackRetries: false,
       });
 
-      if (!generated.parsed?.question?.prompt?.trim()) {
-        throw new GeminiServiceError(
-          'The follow-up question was incomplete. Please retry.',
-          502,
-          'MISSING_NEXT_QUESTION',
-          true,
-        );
+      if (generated.parsed?.question?.prompt?.trim()) {
+        candidateNextQuestion = generated.parsed.question;
+        needsNextQuestion = false;
       }
-
-      candidateNextQuestion = generated.parsed.question;
-      finalRawText = JSON.stringify({
-        outcomeType: 'ASSESSED',
-        assessment: assessmentValidation.feedback,
-        nextQuestion: candidateNextQuestion,
-      });
     }
+  }
+
+  if (!assessmentValidation.valid || needsNextQuestion) {
+    throw new GeminiServiceError(
+      'The coaching model returned incomplete assessment feedback. Your current question, answer, and progress remain intact—please retry.',
+      502,
+      'INCOMPLETE_ASSESSMENT',
+      true,
+    );
   }
 
   const feedback = assessmentValidation.feedback;
@@ -807,30 +1203,49 @@ export async function submitAnswerTurn(params: {
     };
   }
 
-  const updatedHistory: ConversationTurn[] = [
-    ...history,
-    { role: 'user', text: userPrompt },
-    { role: 'model', text: finalRawText },
-  ];
+  const compactModelHistory = JSON.stringify({
+    outcomeType: 'ASSESSED',
+    assessment: {
+      rating: feedback.rating,
+      correctPart: feedback.correctPart,
+      strengths: feedback.strengths,
+      missingLinkOrImprovementSummary: feedback.missingLinkOrImprovementSummary,
+      areasForImprovement: feedback.areasForImprovement,
+      practiceAction: feedback.practiceAction,
+      adaptedDifficulty: feedback.adaptedDifficulty,
+    },
+    ...(nextQuestion ? { nextQuestion } : {}),
+  });
 
   return {
     outcomeType: 'ASSESSED',
     feedback,
     nextQuestion,
-    history: updatedHistory,
+    history: [
+      ...history,
+      { role: 'user', text: compactUserHistory },
+      { role: 'model', text: compactModelHistory },
+    ],
   };
 }
 
 export async function requestHintTurn(params: {
+  config: SessionConfig;
   activeQuestion: InterviewQuestion;
   history: ConversationTurn[];
 }): Promise<{ hintText: string; history: ConversationTurn[] }> {
-  const { activeQuestion, history } = params;
+  const { config, activeQuestion, history } = params;
 
   const userPrompt = [
-    `The candidate is requesting a hint for active Question ${activeQuestion.number} (${activeQuestion.category}, ${activeQuestion.difficulty}).`,
-    'Provide limited, constructive guidance that nudges their thinking without revealing the complete answer and without advancing the interview.',
-  ].join('\n');
+    `Target role: ${config.role}`,
+    `Question ${activeQuestion.number} (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+    activeQuestion.assumptions
+      ? `Given assumptions: ${activeQuestion.assumptions}`
+      : '',
+    'Provide a limited, constructive hint (2-3 sentences) nudging the candidate without revealing the full answer.',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const schema: Schema = {
     type: Type.OBJECT,
@@ -840,9 +1255,11 @@ export async function requestHintTurn(params: {
     required: ['hintText'],
   };
 
-  const { parsed, rawText } = await generateStructuredJson<{
-    hintText: string;
-  }>(history, userPrompt, schema);
+  const { parsed } = await executeGeminiStructuredRequest<{ hintText: string }>({
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    systemInstruction: HINT_SYSTEM_INSTRUCTION,
+    responseSchema: schema,
+  });
 
   const hintText = parsed.hintText?.trim();
   if (!hintText) {
@@ -858,8 +1275,11 @@ export async function requestHintTurn(params: {
     hintText,
     history: [
       ...history,
-      { role: 'user', text: userPrompt },
-      { role: 'model', text: rawText },
+      {
+        role: 'user',
+        text: `Requested hint for Question ${activeQuestion.number} (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+      },
+      { role: 'model', text: JSON.stringify({ hintText }) },
     ],
   };
 }
@@ -881,25 +1301,64 @@ export async function skipQuestionTurn(params: {
     config.category,
     nextNumber,
   );
+  const askedPrompts = extractAskedPrompts(history);
+
+  // Check if the active question already has a verified prepared reference answer
+  const preparedMatch = findPreparedQuestionByPrompt(
+    config.role,
+    activeQuestion.category,
+    activeQuestion.prompt,
+  );
+
+  if (preparedMatch && isFinalQuestion) {
+    const skippedNotice = `Question ${activeQuestion.number} marked as Not Assessed. Difficulty remains at ${activeQuestion.difficulty}.`;
+    return {
+      skippedNotice,
+      illustrativeStrongAnswer: preparedMatch.referenceAnswer,
+      history: [
+        ...history,
+        {
+          role: 'user',
+          text: `Skipped Question ${activeQuestion.number} (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+        },
+        {
+          role: 'model',
+          text: JSON.stringify({ skippedNotice }),
+        },
+      ],
+    };
+  }
 
   const userPrompt = [
-    `The candidate explicitly skips Question ${activeQuestion.number} of ${config.length} (${activeQuestion.category}, ${activeQuestion.difficulty}).`,
-    'Mark Question ' + activeQuestion.number + ' as Not Assessed.',
-    'Provide a concise illustrative strong answer for the skipped question.',
-    `Keep difficulty unchanged at ${activeQuestion.difficulty}.`,
+    `Role: ${config.role}`,
+    `Skipped Question ${activeQuestion.number} of ${config.length} (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+    preparedMatch
+      ? 'An illustrative answer is already available; set illustrativeStrongAnswer to "Prepared" or provide a concise summary.'
+      : 'Provide a concise illustrative strong answer for the skipped question.',
     isFinalQuestion
       ? 'This was the final question of the session, so omit nextQuestion.'
       : `Generate nextQuestion as Question ${nextNumber} of ${config.length} with category "${nextExpectedCategory}" and difficulty "${activeQuestion.difficulty}".`,
-  ].join('\n');
+    askedPrompts.length > 0
+      ? `Avoid repeating earlier prompts: ${askedPrompts.slice(-8).join(' | ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const schema: Schema = {
     type: Type.OBJECT,
     properties: {
       skippedNotice: { type: Type.STRING },
-      illustrativeStrongAnswer: { type: Type.STRING },
-      nextQuestion: QUESTION_SCHEMA,
+      ...(!preparedMatch ? { illustrativeStrongAnswer: { type: Type.STRING } } : {}),
+      ...(isFinalQuestion ? {} : { nextQuestion: QUESTION_SCHEMA }),
     },
-    required: ['skippedNotice', 'illustrativeStrongAnswer'],
+    required: isFinalQuestion
+      ? ['skippedNotice', ...(!preparedMatch ? ['illustrativeStrongAnswer'] : [])]
+      : [
+          'skippedNotice',
+          ...(!preparedMatch ? ['illustrativeStrongAnswer'] : []),
+          'nextQuestion',
+        ],
   };
 
   interface RawSkipPayload {
@@ -908,13 +1367,14 @@ export async function skipQuestionTurn(params: {
     nextQuestion?: InterviewQuestion;
   }
 
-  const { parsed, rawText } = await generateStructuredJson<RawSkipPayload>(
-    history,
-    userPrompt,
-    schema,
-  );
+  const { parsed } = await executeGeminiStructuredRequest<RawSkipPayload>({
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    systemInstruction: SKIP_SYSTEM_INSTRUCTION,
+    responseSchema: schema,
+  });
 
-  const illustrativeStrongAnswer = parsed.illustrativeStrongAnswer?.trim();
+  const illustrativeStrongAnswer =
+    preparedMatch?.referenceAnswer ?? parsed.illustrativeStrongAnswer?.trim();
   if (!illustrativeStrongAnswer) {
     throw new GeminiServiceError(
       'Could not generate the illustrative answer for the skipped question. Please retry.',
@@ -943,135 +1403,362 @@ export async function skipQuestionTurn(params: {
     };
   }
 
+  const skippedNotice =
+    parsed.skippedNotice?.trim() ||
+    `Question ${activeQuestion.number} marked as Not Assessed. Difficulty remains at ${activeQuestion.difficulty}.`;
+
   return {
-    skippedNotice:
-      parsed.skippedNotice?.trim() ||
-      `Question ${activeQuestion.number} marked as Not Assessed. Difficulty remains at ${activeQuestion.difficulty}.`,
+    skippedNotice,
     illustrativeStrongAnswer,
     nextQuestion,
     history: [
       ...history,
-      { role: 'user', text: userPrompt },
-      { role: 'model', text: rawText },
+      {
+        role: 'user',
+        text: `Skipped Question ${activeQuestion.number} (${activeQuestion.category}, ${activeQuestion.difficulty}): "${activeQuestion.prompt}"`,
+      },
+      {
+        role: 'model',
+        text: JSON.stringify({
+          skippedNotice,
+          ...(nextQuestion ? { nextQuestion } : {}),
+        }),
+      },
     ],
   };
 }
+
+interface RawSummaryPayload {
+  sessionOverview?: unknown;
+  demonstratedStrengths?: unknown;
+  identifiedKnowledgeGaps?: unknown;
+  recommendedStudyPriorities?: unknown;
+  educationalDisclaimer?: unknown;
+}
+
+const SUMMARY_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    sessionOverview: { type: Type.STRING },
+    demonstratedStrengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+    identifiedKnowledgeGaps: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    recommendedStudyPriorities: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    educationalDisclaimer: { type: Type.STRING },
+  },
+  required: [
+    'sessionOverview',
+    'demonstratedStrengths',
+    'identifiedKnowledgeGaps',
+    'recommendedStudyPriorities',
+    'educationalDisclaimer',
+  ],
+};
+
+function validateSummaryPayload(raw: RawSummaryPayload | undefined):
+  | {
+      valid: true;
+      data: {
+        sessionOverview: string;
+        demonstratedStrengths: string[];
+        identifiedKnowledgeGaps: string[];
+        recommendedStudyPriorities: string[];
+        educationalDisclaimer: string;
+      };
+    }
+  | { valid: false; missingFields: string[] } {
+  const missingFields: string[] = [];
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      valid: false,
+      missingFields: [
+        'sessionOverview',
+        'demonstratedStrengths',
+        'identifiedKnowledgeGaps',
+        'recommendedStudyPriorities',
+        'educationalDisclaimer',
+      ],
+    };
+  }
+
+  if (!isMeaningfulText(raw.sessionOverview, 15)) {
+    missingFields.push('sessionOverview');
+  }
+  const demonstratedStrengths = extractMeaningfulList(
+    raw.demonstratedStrengths,
+    5,
+  );
+  if (demonstratedStrengths.length === 0) {
+    missingFields.push('demonstratedStrengths');
+  }
+  const identifiedKnowledgeGaps = extractMeaningfulList(
+    raw.identifiedKnowledgeGaps,
+    5,
+  );
+  if (identifiedKnowledgeGaps.length === 0) {
+    missingFields.push('identifiedKnowledgeGaps');
+  }
+  const recommendedStudyPriorities = extractMeaningfulList(
+    raw.recommendedStudyPriorities,
+    5,
+  );
+  if (recommendedStudyPriorities.length === 0) {
+    missingFields.push('recommendedStudyPriorities');
+  }
+  if (!isMeaningfulText(raw.educationalDisclaimer, 15)) {
+    missingFields.push('educationalDisclaimer');
+  }
+
+  if (missingFields.length > 0) {
+    return { valid: false, missingFields };
+  }
+
+  return {
+    valid: true,
+    data: {
+      sessionOverview: (raw.sessionOverview as string).trim(),
+      demonstratedStrengths,
+      identifiedKnowledgeGaps,
+      recommendedStudyPriorities,
+      educationalDisclaimer: (raw.educationalDisclaimer as string).trim(),
+    },
+  };
+}
+
+function formatAssessedDigestsForSummaryPrompt(
+  digests: AssessedQuestionSummary[],
+): string {
+  return digests
+    .map((item) =>
+      [
+        `Q${item.questionNumber} (${item.category}, ${item.difficulty}) — Topic: "${item.topic}"`,
+        `  Rating: ${item.rating}`,
+        item.strengths.length > 0
+          ? `  Strengths: ${item.strengths.join('; ')}`
+          : item.correctPart
+            ? `  Correct foundation: ${item.correctPart}`
+            : '',
+        item.missingLinkOrImprovementSummary || item.areasForImprovement.length > 0
+          ? `  Improvement areas: ${[
+              item.missingLinkOrImprovementSummary,
+              ...item.areasForImprovement,
+            ]
+              .filter(Boolean)
+              .join('; ')}`
+          : '',
+        item.practiceAction
+          ? `  Practice action: ${item.practiceAction}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+    .join('\n\n');
+}
+
+export type SummaryStructuredRunner = (params: {
+  contents: Content[];
+  systemInstruction: string;
+  responseSchema: Schema;
+  deadlineAt?: number;
+  allowFallbackRetries?: boolean;
+  maxAttempts?: number;
+}) => Promise<{ parsed: RawSummaryPayload; rawText: string; deadlineAt: number }>;
 
 export async function generateSummaryTurn(params: {
   config: SessionConfig;
   counts: OutcomeCounts;
   isPartialSession: boolean;
-  history: ConversationTurn[];
+  assessedSummaries?: AssessedQuestionSummary[];
+  history?: ConversationTurn[];
+  _runner?: SummaryStructuredRunner;
 }): Promise<{
   summary: SessionSummaryData;
   history: ConversationTurn[];
 }> {
-  const { config, counts, isPartialSession, history } = params;
+  const { config, counts, isPartialSession } = params;
+  const history = Array.isArray(params.history) ? params.history : [];
+  const digests =
+    params.assessedSummaries && params.assessedSummaries.length > 0
+      ? params.assessedSummaries
+      : extractAssessedSummariesFromHistory(history);
 
-  const userPrompt = [
-    `End the interview now and produce the final session summary for this ${config.role} mock interview.`,
-    'Report ONLY performance observed during this current session.',
-    '',
-    'Exact Question Outcome Counts (must sum to requested length):',
-    `- Assessed: ${counts.assessed}`,
-    `- Skipped (Not Assessed): ${counts.skipped}`,
-    `- Unanswered (active question left unanswered): ${counts.unanswered}`,
-    `- Not presented (never presented): ${counts.notPresented}`,
-    `- Requested session length: ${counts.totalLength}`,
-    `- Session completion status: ${isPartialSession ? 'Partial session (incomplete)' : 'Completed session'}`,
-    '',
-    'Mandatory summary rules:',
-    isPartialSession
-      ? '- Explicitly label this as a partial session in sessionOverview and summarize assessed, skipped, unanswered, and not-presented counts separately.'
-      : '- Summarize the completed session including assessed and skipped counts.',
-    counts.assessed === 0
-      ? '- There are 0 assessed answers. Explicitly state in both demonstratedStrengths and identifiedKnowledgeGaps (and sessionOverview) that strengths and knowledge gaps cannot yet be inferred because no answers were assessed.'
-      : '- Base demonstratedStrengths and identifiedKnowledgeGaps strictly on the assessed responses in this session.',
-    '- Remember: A skip is NOT evidence of a knowledge gap.',
-    `- Provide concrete recommendedStudyPriorities tailored to ${config.role}.`,
-    '- In educationalDisclaimer, explain clearly that assessments are for educational practice and do not represent official employer evaluations or guarantee employment outcomes.',
-  ].join('\n');
+  // Deterministic summary when 0 questions were assessed (avoids model call and prevents fabrication)
+  if (counts.assessed === 0 || digests.length === 0) {
+    const summary = buildZeroAssessedSummary({
+      config,
+      counts,
+      isPartialSession,
+    });
 
-  const schema: Schema = {
-    type: Type.OBJECT,
-    properties: {
-      sessionOverview: { type: Type.STRING },
-      demonstratedStrengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-      identifiedKnowledgeGaps: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-      recommendedStudyPriorities: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-      educationalDisclaimer: { type: Type.STRING },
-    },
-    required: [
-      'sessionOverview',
-      'demonstratedStrengths',
-      'identifiedKnowledgeGaps',
-      'recommendedStudyPriorities',
-      'educationalDisclaimer',
-    ],
-  };
-
-  interface RawSummaryPayload {
-    sessionOverview?: string;
-    demonstratedStrengths?: string[];
-    identifiedKnowledgeGaps?: string[];
-    recommendedStudyPriorities?: string[];
-    educationalDisclaimer?: string;
+    return {
+      summary,
+      history,
+    };
   }
 
-  const { parsed, rawText } = await generateStructuredJson<RawSummaryPayload>(
-    history,
-    userPrompt,
-    schema,
+  const userPrompt = [
+    `Produce a concise final session summary for a ${config.role} mock interview (${config.category}, starting difficulty: ${config.startingDifficulty}).`,
+    '',
+    'Verified Session Outcome Counts (computed by application logic):',
+    `- Assessed: ${counts.assessed}`,
+    `- Skipped (Not Assessed): ${counts.skipped}`,
+    `- Unanswered: ${counts.unanswered}`,
+    `- Not presented: ${counts.notPresented}`,
+    `- Requested session length: ${counts.totalLength}`,
+    `- Status: ${isPartialSession ? 'Partial session (ended early)' : 'Completed session'}`,
+    '',
+    'Assessed Question Summaries:',
+    formatAssessedDigestsForSummaryPrompt(digests),
+    '',
+    'Output instructions:',
+    isPartialSession
+      ? '- Begin sessionOverview by noting this was a partial session, and report the assessed/skipped/unanswered/not-presented counts accurately (2-3 sentences).'
+      : '- Write a concise 2-3 sentence sessionOverview referencing the assessed and skipped counts accurately.',
+    '- Synthesize 2-4 concise bullets for demonstratedStrengths, identifiedKnowledgeGaps, and recommendedStudyPriorities strictly from the assessed summaries above.',
+    '- Do NOT treat skipped questions as knowledge gaps.',
+    '- In educationalDisclaimer, state clearly that these assessments are for educational practice only and do not represent official employer evaluations or guarantee employment outcomes.',
+  ].join('\n');
+
+  const runner: SummaryStructuredRunner =
+    params._runner ?? executeGeminiStructuredRequest<RawSummaryPayload>;
+  const deadlineAt = Date.now() + OVERALL_DEADLINE_MS;
+
+  let repairAttempted = false;
+  let lastFailureReason = '';
+
+  const tryParseAndValidate = async (
+    contents: Content[],
+    allowFallbackRetries: boolean,
+  ): Promise<{
+    ok: true;
+    data: {
+      sessionOverview: string;
+      demonstratedStrengths: string[];
+      identifiedKnowledgeGaps: string[];
+      recommendedStudyPriorities: string[];
+      educationalDisclaimer: string;
+    };
+  } | { ok: false; repairable: boolean; reason: string; rawText?: string }> => {
+    try {
+      const { parsed, rawText } = await runner({
+        contents,
+        systemInstruction: SUMMARY_SYSTEM_INSTRUCTION,
+        responseSchema: SUMMARY_RESPONSE_SCHEMA,
+        deadlineAt,
+        allowFallbackRetries,
+        maxAttempts: allowFallbackRetries ? 2 : 1,
+      });
+
+      const validation = validateSummaryPayload(parsed);
+      if (validation.valid) {
+        return { ok: true, data: validation.data };
+      }
+
+      return {
+        ok: false,
+        repairable: true,
+        reason: `Incomplete summary fields (${validation.missingFields.join(', ')})`,
+        rawText,
+      };
+    } catch (err) {
+      if (
+        err instanceof GeminiServiceError &&
+        (err.code === 'INVALID_JSON_RESPONSE' ||
+          err.code === 'EMPTY_MODEL_RESPONSE')
+      ) {
+        return {
+          ok: false,
+          repairable: true,
+          reason: err.message,
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        repairable: false,
+        reason: message,
+      };
+    }
+  };
+
+  let attemptResult = await tryParseAndValidate(
+    [{ role: 'user', parts: [{ text: userPrompt }] }],
+    true,
   );
 
-  if (!parsed.sessionOverview?.trim()) {
-    throw new GeminiServiceError(
-      'Session summary could not be generated cleanly. Please retry.',
-      502,
-      'INCOMPLETE_SUMMARY',
-      true,
+  // At most ONE targeted repair attempt when JSON is malformed or required fields are incomplete
+  if (
+    !attemptResult.ok &&
+    attemptResult.repairable &&
+    !repairAttempted &&
+    deadlineAt - Date.now() >= MIN_ATTEMPT_BUDGET_MS
+  ) {
+    repairAttempted = true;
+    lastFailureReason = attemptResult.reason;
+    const repairPrompt = [
+      `Your previous summary output failed validation (${attemptResult.reason}).`,
+      'Return valid JSON matching the schema with every required field meaningfully populated:',
+      '- sessionOverview (2-3 sentence string)',
+      '- demonstratedStrengths (non-empty array of concise strings)',
+      '- identifiedKnowledgeGaps (non-empty array of concise strings)',
+      '- recommendedStudyPriorities (non-empty array of concise strings)',
+      `- educationalDisclaimer (string, e.g. "${EDUCATIONAL_DISCLAIMER}")`,
+    ].join('\n');
+
+    attemptResult = await tryParseAndValidate(
+      [
+        { role: 'user', parts: [{ text: userPrompt }] },
+        ...(attemptResult.rawText
+          ? [{ role: 'model' as const, parts: [{ text: attemptResult.rawText }] }]
+          : []),
+        { role: 'user', parts: [{ text: repairPrompt }] },
+      ],
+      false,
     );
   }
 
-  const summary: SessionSummaryData = {
-    isPartialSession,
+  if (attemptResult.ok) {
+    const summary: SessionSummaryData = {
+      isPartialSession,
+      generationSource: 'ai',
+      counts,
+      sessionOverview: attemptResult.data.sessionOverview,
+      demonstratedStrengths: attemptResult.data.demonstratedStrengths,
+      identifiedKnowledgeGaps: attemptResult.data.identifiedKnowledgeGaps,
+      recommendedStudyPriorities:
+        attemptResult.data.recommendedStudyPriorities,
+      educationalDisclaimer: attemptResult.data.educationalDisclaimer,
+    };
+
+    return {
+      summary,
+      history,
+    };
+  }
+
+  const failureReason = attemptResult.reason || lastFailureReason;
+  console.warn(
+    `[geminiClient] AI narrative summary unavailable (${failureReason}); compiling summary deterministically from ${digests.length} existing assessment(s).`,
+  );
+
+  const compiledSummary = compileSummaryFromAssessments({
+    config,
     counts,
-    sessionOverview: parsed.sessionOverview.trim(),
-    demonstratedStrengths:
-      counts.assessed === 0
-        ? [
-            'Strengths cannot yet be inferred because no answers were assessed during this session.',
-          ]
-        : (parsed.demonstratedStrengths?.map((s) => s.trim()).filter(Boolean) ??
-            []),
-    identifiedKnowledgeGaps:
-      counts.assessed === 0
-        ? [
-            'Knowledge gaps cannot yet be inferred because no answers were assessed during this session (skipped questions are not evidence of knowledge gaps).',
-          ]
-        : (parsed.identifiedKnowledgeGaps
-            ?.map((s) => s.trim())
-            .filter(Boolean) ?? []),
-    recommendedStudyPriorities:
-      parsed.recommendedStudyPriorities?.map((s) => s.trim()).filter(Boolean) ??
-      [],
-    educationalDisclaimer:
-      parsed.educationalDisclaimer?.trim() ||
-      'These assessments are provided solely for educational interview practice and do not represent official employer evaluations or guarantee internship or employment outcomes.',
-  };
+    isPartialSession,
+    assessedSummaries: digests,
+    compilationNotice:
+      'Compiled deterministically from your completed AI question assessments after the live narrative summary request could not complete.',
+  });
 
   return {
-    summary,
-    history: [
-      ...history,
-      { role: 'user', text: userPrompt },
-      { role: 'model', text: rawText },
-    ],
+    summary: compiledSummary,
+    history,
   };
 }
